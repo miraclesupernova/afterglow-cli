@@ -12,9 +12,11 @@ afterglow release publish \
   "dist/Meridian 1.4.0.pkg" "dist/Meridian 1.4.0.exe"
 ```
 
-If an upload is interrupted, run the same command again and it picks up where it stopped.
+If an upload is interrupted, run the same command again and it picks up where it stopped. Before
+publishing, it waits while Afterglow checks each uploaded installer's SHA-256; if a check fails,
+running the command again uploads that installer anew.
 `afterglow release publish -h` lists every flag, and the
-[releases guide](https://afterglow.audio/docs/releases) explains them.
+[releases guide](https://docs.afterglow.audio/docs/releases) explains them.
 
 ## Install
 

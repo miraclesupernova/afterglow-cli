@@ -119,6 +119,7 @@ type artifactJSON struct {
 	Size     int64  `json:"size"`
 	SHA256   string `json:"sha256"`
 	State    string `json:"state"`
+	Failure  string `json:"failure"`
 	Sparkle  string `json:"sparkle_signature"`
 }
 
@@ -126,6 +127,7 @@ type releaseJSON struct {
 	ID        string         `json:"id"`
 	Version   string         `json:"version"`
 	State     string         `json:"state"`
+	Public    bool           `json:"public"`
 	Artifacts []artifactJSON `json:"artifacts"`
 }
 

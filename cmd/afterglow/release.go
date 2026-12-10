@@ -147,7 +147,7 @@ func (c ctxReader) Read(p []byte) (int, error) {
 // publishOptions are release publish's flags.
 type publishOptions struct {
 	product, version, channel, notesFile, date, api, sparkleKey string
-	draft                                                       bool
+	draft, public                                               bool
 	parallel                                                    int
 }
 
@@ -162,6 +162,7 @@ func parsePublish(ctx context.Context, args []string, getenv func(string) string
 	fs.StringVar(&o.notesFile, "notes-file", "", "a plain text file of release notes")
 	fs.StringVar(&o.date, "date", "", "the date compiled into the build, YYYY-MM-DD (default: today)")
 	fs.BoolVar(&o.draft, "draft", false, "upload, but leave the release as a draft")
+	fs.BoolVar(&o.public, "public", false, "let anyone download it from the product's public links, and plugins in trial (for a trial's installers)")
 	fs.IntVar(&o.parallel, "parallel", 4, "how many parts to upload at once")
 	fs.StringVar(&o.sparkleKey, "sparkle-key", "", "a file holding the Sparkle EdDSA private key (generate_keys -x), to sign macOS installers for Sparkle")
 	o.api = getenv("AFTERGLOW_API_URL")
@@ -282,20 +283,25 @@ func (p publisher) release(ctx context.Context) (releaseJSON, error) {
 	var r releaseJSON
 	if len(list.Data) == 1 {
 		r = list.Data[0]
-		if r.State == "draft" && len(body) > 0 {
-			err := p.api.do(ctx, http.MethodPatch, "/v1/releases/"+r.ID, body, &r)
-			return r, err
+		switch {
+		case r.State == "draft" && len(body) > 0:
+			err = p.api.do(ctx, http.MethodPatch, "/v1/releases/"+r.ID, body, &r)
+		case r.State == "published" && p.opts.public && !r.Public: // only public changes once published
+			err = p.api.do(ctx, http.MethodPatch, "/v1/releases/"+r.ID, map[string]any{"public": true}, &r)
 		}
-		return r, nil
+		return r, err
 	}
 	body["product_id"], body["version"] = p.opts.product, p.opts.version
 	err = p.api.do(ctx, http.MethodPost, "/v1/releases", body, &r)
 	return r, err
 }
 
-// releaseBody holds the release's channel, notes and date, as given.
+// releaseBody holds the release's channel, notes, date and public, as given.
 func (p publisher) releaseBody() (map[string]any, error) {
 	body := map[string]any{}
+	if p.opts.public {
+		body["public"] = true
+	}
 	if p.opts.channel != "" {
 		body["channel"] = p.opts.channel
 	}

@@ -10,7 +10,10 @@ import (
 
 // publish uploads every installer to the version's release and publishes
 // it. Running it again resumes: installers already uploaded with the same
-// SHA-256 are kept, changed ones are replaced, and pending ones are resumed.
+// SHA-256 are kept, changed ones (and any whose check failed) are
+// replaced, and pending ones are resumed. Afterglow checks each uploaded
+// installer's SHA-256 before the release may be published, so publish
+// waits for the checks.
 func (p publisher) publish(ctx context.Context, files []installer) error {
 	r, err := p.release(ctx)
 	if err != nil {
@@ -35,8 +38,11 @@ func (p publisher) publish(ctx context.Context, files []installer) error {
 		}
 	}
 	if p.opts.draft {
-		p.say("%s is uploaded and left as a draft (%s).", r.Version, r.ID)
+		p.say("%s is uploaded and left as a draft (%s); Afterglow checks each installer before it can be published.", r.Version, r.ID)
 		return nil
+	}
+	if err := p.waitChecked(ctx, r.ID); err != nil {
+		return err
 	}
 	if err := p.api.do(ctx, http.MethodPost, "/v1/releases/"+r.ID+"/publish", nil, &r); err != nil {
 		return err
@@ -48,7 +54,8 @@ func (p publisher) publish(ctx context.Context, files []installer) error {
 // dropOthers removes the draft's installers for platforms this run doesn't
 // upload, so the release ends up with exactly the files given.
 func (p publisher) dropOthers(ctx context.Context, r releaseJSON, files []installer) error {
-	for _, a := range r.Artifacts {
+	for i := range r.Artifacts {
+		a := &r.Artifacts[i]
 		kept := false
 		for _, in := range files {
 			kept = kept || (a.Platform == in.platform && a.Arch == in.arch)
@@ -83,6 +90,12 @@ func same(a *artifactJSON, in installer) bool {
 	return a.SHA256 == in.sha256 && a.Size == in.size && a.Sparkle == in.sparkle
 }
 
+// reusable reports whether a, the draft's installer for in's target, is
+// in's file and may be kept or resumed: not one whose check failed.
+func reusable(a *artifactJSON, in installer) bool {
+	return a != nil && same(a, in) && a.FileName == in.name && a.State != "failed"
+}
+
 // find is r's installer for in's platform and architecture, or nil.
 func find(r releaseJSON, in installer) *artifactJSON {
 	for i := range r.Artifacts {
@@ -98,8 +111,8 @@ func (p publisher) installer(ctx context.Context, r *releaseJSON, in installer) 
 	base := "/v1/releases/" + r.ID + "/artifacts"
 	var ans uploadAnswer
 	switch a := find(*r, in); {
-	case a != nil && same(a, in) && a.FileName == in.name:
-		if a.State == "uploaded" {
+	case reusable(a, in):
+		if a.State == "uploaded" || a.State == "verifying" {
 			p.say("%s: already uploaded.", in.name)
 			return nil
 		}
@@ -107,7 +120,7 @@ func (p publisher) installer(ctx context.Context, r *releaseJSON, in installer) 
 			return err
 		}
 	default:
-		if a != nil { // another build for this platform: replace it
+		if a != nil { // another build for this platform, or a failed check: replace it
 			if err := p.api.do(ctx, http.MethodDelete, base+"/"+a.ID, nil, nil); err != nil {
 				return err
 			}
