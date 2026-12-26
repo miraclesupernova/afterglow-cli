@@ -18,6 +18,16 @@ running the command again uploads that installer anew.
 `afterglow release publish -h` lists every flag, and the
 [releases guide](https://docs.afterglow.audio/docs/releases) explains them.
 
+It also encrypts content that only a valid licence unlocks:
+
+```sh
+export AFTERGLOW_CONTENT_KEY=agck_...
+afterglow content seal --out presets.sealed presets.bin
+```
+
+The [licence-bound content guide](https://docs.afterglow.audio/docs/licence-bound-content) shows how
+the plugin opens it. This command uses no network.
+
 ## Install
 
 Download the archive for your platform from
@@ -46,9 +56,10 @@ which installs and checks the CLI for you.
 
 | Variable | |
 |---|---|
-| `AFTERGLOW_API_KEY` | Required. A secret key, or a restricted key with `releases:write`. |
+| `AFTERGLOW_API_KEY` | Required for `release publish`. A secret key, or a restricted key with `releases:write`. |
 | `AFTERGLOW_API_URL` | The API to use. Defaults to `https://api.afterglow.audio`. |
 | `AFTERGLOW_SPARKLE_KEY` | Your Sparkle private key (base64), to sign macOS installers for Sparkle updates. `--sparkle-key` takes the same key from a file instead. |
+| `AFTERGLOW_CONTENT_KEY` | Your product's content key (`agck_...`), for `afterglow content seal`. `--key-file` takes the same key from a file instead. |
 
 In a GitHub Actions run for a pushed tag, `--version` defaults to the tag without its leading `v`.
 
@@ -59,4 +70,5 @@ We don't accept pull requests here. Please report bugs and ask questions at
 
 ## Licence
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for
+the Go packages it contains.

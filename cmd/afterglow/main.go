@@ -1,5 +1,6 @@
 // Command afterglow uploads a plugin's installers to Afterglow and publishes
-// the release. It uses only the public /v1 API.
+// the release, using only the public /v1 API. It also seals content that
+// only a licence unlocks, with no network at all.
 package main
 
 import (
@@ -35,9 +36,10 @@ const usage = `usage: afterglow <command>
 
 commands:
   release publish   upload installers and publish a release
+  content seal      encrypt a file that only a licence unlocks
   version           print the CLI version
 
-Run "afterglow release publish -h" for its flags.`
+Run "afterglow release publish -h" or "afterglow content seal -h" for the flags.`
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -62,6 +64,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			stop()
 		}()
 		return runRelease(ctx, args[1:], os.Getenv, httpClient(), stdout, stderr) // the CLI reads its own environment
+	case "content":
+		return runContent(args[1:], os.Getenv, stdout, stderr) // the CLI reads its own environment
 	case "version", "--version":
 		_, _ = fmt.Fprintln(stdout, "afterglow", cliVersion())
 		return 0
