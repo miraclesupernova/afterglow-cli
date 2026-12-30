@@ -5,21 +5,21 @@ name: Release
 # pre-release part, such as v1.2.0-rc.1, is published as a pre-release, so
 # it never becomes the latest release.
 #
-# The release is created with the workflow's own GITHUB_TOKEN, not a
-# personal token. Every action is pinned to a full commit SHA because this
-# job can publish a release, and a retagged action must not be able to run
-# here. If the release already exists, the job fails; delete the release to
-# publish the tag again.
+# Only the publish job can write to the repository, and it runs no code from
+# it: it attests that this workflow built the archives, then publishes them,
+# with the workflow's own GITHUB_TOKEN. Every action is pinned to a full
+# commit SHA. If the release already exists, the job fails.
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,12 +35,40 @@ jobs:
         env:
           REQUIRE_SIGNATURES: "1"
         run: scripts/dist.sh "${GITHUB_REF_NAME#v}" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Check
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          [ "$(find . -type f | wc -l)" -eq 7 ]
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/afterglow_*
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           flags=()
           case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag "${flags[@]}" \
             --title "afterglow $GITHUB_REF_NAME" \
-            --notes "Check an archive against SHA256SUMS before you run it: \`shasum -a 256 -c SHA256SUMS --ignore-missing\`."
+            --notes "Check an archive before you run it: \`shasum -a 256 -c SHA256SUMS --ignore-missing\`, or \`gh attestation verify <archive> --repo $GITHUB_REPOSITORY\`."

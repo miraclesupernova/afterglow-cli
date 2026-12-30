@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHelp(t *testing.T) {
@@ -87,10 +88,15 @@ func TestPartURLStaysOutOfErrors(t *testing.T) {
 	}
 	h, _ := os.Open(f)
 	defer func() { _ = h.Close() }()
-	_, perr := putPart(t.Context(), http.DefaultClient, "http://127.0.0.1:1/obj?X-Amz-Signature=secretsig", h, 0, 3)
+	_, perr := quiet(http.DefaultClient).put(t.Context(), partURLJSON{1, "http://127.0.0.1:1/obj?X-Amz-Signature=secretsig"}, h, 0, 3)
 	if perr == nil || strings.Contains(perr.Error(), "secretsig") {
 		t.Fatalf("part error = %v", perr)
 	}
+}
+
+// quiet is an uploader that says nothing.
+func quiet(hc *http.Client) uploader {
+	return uploader{hc: hc, parallel: 2, stall: time.Minute, progress: func(int) {}, retrying: func(int, error, time.Duration) {}}
 }
 
 func TestCheckPlan(t *testing.T) {
@@ -98,10 +104,7 @@ func TestCheckPlan(t *testing.T) {
 	plan := func(size int64, numbers ...int) uploadJSON {
 		up := uploadJSON{PartSize: size}
 		for _, n := range numbers {
-			up.Parts = append(up.Parts, struct {
-				Number int    `json:"number"`
-				URL    string `json:"url"`
-			}{n, "https://bucket.example/p"})
+			up.Parts = append(up.Parts, partURLJSON{n, "https://bucket.example/p"})
 		}
 		return up
 	}
@@ -117,6 +120,8 @@ func TestCheckPlan(t *testing.T) {
 		"out of order":      {32, plan(16, 2, 1), false},
 		"no part size":      {32, plan(0, 1, 2), false},
 		"no parts":          {32, plan(16), false},
+		"plain http":        {16, uploadJSON{PartSize: 16, Parts: []partURLJSON{{1, "http://bucket.example/p"}}}, false},
+		"to this machine":   {16, uploadJSON{PartSize: 16, Parts: []partURLJSON{{1, "http://127.0.0.1:9002/p"}}}, true},
 	} {
 		if err := checkPlan(c.size, c.up); (err == nil) != c.ok {
 			t.Errorf("%s: %v", name, err)
@@ -137,12 +142,8 @@ func TestUploadChecksThePlan(t *testing.T) {
 	if err := os.WriteFile(f, bytes.Repeat([]byte("a"), 40), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	up := uploadJSON{PartSize: 16}
-	up.Parts = append(up.Parts, struct {
-		Number int    `json:"number"`
-		URL    string `json:"url"`
-	}{1, srv.URL + "/p1"})
-	if _, err := uploadParts(t.Context(), srv.Client(), f, 40, up, 2, func(int) {}); err == nil || calls != 0 {
+	up := uploadJSON{PartSize: 16, Parts: []partURLJSON{{1, srv.URL + "/p1"}}}
+	if _, err := quiet(srv.Client()).send(t.Context(), f, 40, up); err == nil || calls != 0 {
 		t.Fatalf("a plan short of the file: %v after %d calls", err, calls)
 	}
 }
@@ -163,7 +164,7 @@ func TestPartRefusals(t *testing.T) {
 			calls++
 			w.WriteHeader(status)
 		}))
-		_, err := putPart(t.Context(), srv.Client(), srv.URL+"/obj", h, 0, 3)
+		_, err := quiet(srv.Client()).put(t.Context(), partURLJSON{1, srv.URL + "/obj"}, h, 0, 3)
 		srv.Close()
 		if !errors.Is(err, errPartRefused) || calls != 1 {
 			t.Errorf("HTTP %d: %v after %d calls", status, err, calls)
@@ -197,17 +198,32 @@ func TestHashStopsWhenCanceled(t *testing.T) {
 	}
 }
 
-// A published release counts as the same only with the same file names.
-func TestHoldsAllComparesNames(t *testing.T) {
+// A published release counts as the same only with the same file names, and
+// nothing beside them unless --keep-others.
+func TestDifference(t *testing.T) {
 	t.Parallel()
 	in := installer{name: "Meridian 1.4.pkg", platform: "macos", arch: "universal", sha256: "ab", size: 3}
-	r := releaseJSON{Artifacts: []artifactJSON{{Platform: "macos", Arch: "universal", FileName: "Meridian 1.4.pkg", SHA256: "ab", Size: 3, State: "uploaded"}}}
-	if !holdsAll(r, []installer{in}) {
-		t.Fatal("the same file isn't held")
-	}
-	in.name = "Meridian.pkg"
-	if holdsAll(r, []installer{in}) {
-		t.Fatal("a renamed file counts as held")
+	mac := artifactJSON{Platform: "macos", Arch: "universal", FileName: "Meridian 1.4.pkg", SHA256: "ab", Size: 3, State: "uploaded"}
+	win := artifactJSON{Platform: "windows", Arch: "x64", FileName: "Meridian.exe", State: "uploaded"}
+	change := func(f func(*artifactJSON)) []artifactJSON { a := mac; f(&a); return []artifactJSON{a} }
+	for name, c := range map[string]struct {
+		holds []artifactJSON
+		keep  bool
+		want  string
+	}{
+		"the same":          {[]artifactJSON{mac}, false, ""},
+		"renamed":           {change(func(a *artifactJSON) { a.FileName = "M.pkg" }), false, "is M.pkg, not"},
+		"another build":     {change(func(a *artifactJSON) { a.SHA256 = "cd" }), false, "another build"},
+		"another signature": {change(func(a *artifactJSON) { a.Sparkle = "s" }), false, "Sparkle"},
+		"still checking":    {change(func(a *artifactJSON) { a.State = "verifying" }), false, "not uploaded"},
+		"missing":           {[]artifactJSON{win}, true, "no installer for macos/universal"},
+		"one more":          {[]artifactJSON{mac, win}, false, "also has Meridian.exe"},
+		"one more, kept":    {[]artifactJSON{mac, win}, true, ""},
+	} {
+		p := publisher{opts: publishOptions{keepOthers: c.keep}}
+		if got := p.difference(releaseJSON{Artifacts: c.holds}, []installer{in}); (got == "") != (c.want == "") || !strings.Contains(got, c.want) {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
 	}
 }
 
@@ -222,7 +238,7 @@ func TestReleaseVersionChecked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := publisher{api: c, out: io.Discard, opts: publishOptions{product: "prd_1", version: "2.0.0"}}
+	p := publisher{api: c, say: func(string, ...any) {}, opts: publishOptions{product: "prd_1", version: "2.0.0"}}
 	if _, err := p.release(t.Context()); err == nil {
 		t.Fatal("another version's release was used")
 	}

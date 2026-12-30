@@ -10,33 +10,50 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
 
 const releaseUsage = `usage: afterglow release publish --product prd_... [--version 1.4.0] [flags] INSTALLER...
 
-Uploads each installer and publishes the release. If the upload is
-interrupted, run the same command again: installers already uploaded with
-the same SHA-256 are kept, and the others are uploaded or replaced.
+Uploads each installer and publishes the release. If it is interrupted, run
+the same command again: installers already uploaded with the same SHA-256 are
+kept, and the others are uploaded or replaced. An installer that was only
+partly uploaded is sent again from the start.
+
+A draft keeps the channel, notes, date and --public it has, unless they are
+given again. The release ends up with exactly the installers given. To upload from
+several jobs, run each with --draft --keep-others, then publish the draft
+once with --existing-draft.
 
 The platform comes from the file extension: .pkg and .dmg are macos, .exe
 and .msi are windows, .deb, .rpm and .AppImage are linux. For other files,
 or to set the architecture, add @platform[/arch] after the path, for
-example "Meridian.zip@macos" or "Meridian.exe@windows/arm64".
+example "Meridian.zip@macos" or "Meridian.exe@windows/arm64". A path with *
+or ? that the shell left as it is, as on Windows, is matched here.
 
 environment:
-  AFTERGLOW_API_KEY      a secret key, or a restricted key with releases:write
+  AFTERGLOW_API_KEY      a secret key, or a restricted key with releases:read
+                         and releases:write
   AFTERGLOW_API_URL      the API, https://api.afterglow.audio by default
   AFTERGLOW_SPARKLE_KEY  the Sparkle private key itself, in base64 (for CI);
                          --sparkle-key, which takes a file, wins over it
 
 --version is required, except in a GitHub Actions run for a pushed tag,
 where it defaults to the tag without its leading "v" (v1.4.0 gives 1.4.0).
+
+exit codes:
+  0    done
+  1    failed for another reason, such as an installer's check
+  2    the command, a file or a value is wrong
+  3    the API key was refused, or lacks a permission
+  4    the release or the storage quota doesn't allow it
+  5    a temporary failure: run the same command again
+  130  interrupted
 
 flags:`
 
@@ -45,6 +62,15 @@ type installer struct {
 	path, name, platform, arch, sha256 string
 	size                               int64
 	sparkle                            string // macOS: the Sparkle EdDSA signature, base64
+}
+
+// fields are what the API is told of the installer.
+func (in *installer) fields() map[string]any {
+	body := map[string]any{"platform": in.platform, "arch": in.arch, "file_name": in.name, "size": in.size, "sha256": in.sha256}
+	if in.sparkle != "" {
+		body["sparkle_signature"] = in.sparkle
+	}
+	return body
 }
 
 // fileNamePattern matches the names the API accepts, so a bad name fails
@@ -63,41 +89,98 @@ var platformByExt = map[string]string{
 	".deb": "linux", ".rpm": "linux", ".appimage": "linux",
 }
 
-// parseInstaller reads "path[@platform[/arch]]" and hashes the file.
-func parseInstaller(ctx context.Context, arg string) (installer, error) {
-	in, err := parseTarget(arg)
-	if err != nil {
-		return installer{}, err
+// publicTypes are the files a public release may hold, as the API has them.
+var publicTypes = []string{".pkg", ".dmg", ".exe", ".msi", ".deb", ".rpm", ".appimage", ".zip", ".tar.gz", ".tgz"}
+
+// checkPublic refuses what the API would, before the draft is touched.
+func checkPublic(files []installer) error {
+	for i := range files {
+		name := strings.ToLower(files[i].name)
+		if !slices.ContainsFunc(publicTypes, func(ext string) bool { return strings.HasSuffix(name, ext) }) {
+			return usageErrorf("%s: a public release takes installers and archives only (.pkg, .dmg, .exe, .msi, .deb, .rpm, .AppImage, .zip, .tar.gz or .tgz)", files[i].name)
+		}
 	}
-	if !fileNamePattern.MatchString(in.name) || strings.HasSuffix(in.name, ".") || strings.HasSuffix(in.name, " ") {
-		return installer{}, fmt.Errorf("%s: file names may contain only letters, digits, spaces and . _ - ( ), because customers download the file under this name", in.path)
-	}
-	in.size, in.sha256, err = hashFile(ctx, in.path)
-	return in, err
+	return nil
 }
 
-// parseTarget reads the path and where the installer runs: "@platform[/arch]",
-// or the platform its extension names, on every architecture.
-func parseTarget(arg string) (installer, error) {
-	path, target, err := splitTarget(arg)
-	if err != nil {
-		return installer{}, err
+// maxInstaller is the largest installer the API takes.
+const maxInstaller = 50 << 30
+
+// parseInstallers reads each "path[@platform[/arch]]", matching a pattern
+// the shell left alone, and checks what can be checked without reading the
+// files. A release holds one installer per platform and architecture.
+func parseInstallers(args []string) ([]installer, error) {
+	var files []installer
+	seen := map[string]string{}
+	for _, arg := range args {
+		path, target, err := splitTarget(arg)
+		if err != nil {
+			return nil, err
+		}
+		paths, err := expand(path)
+		if err != nil {
+			return nil, err
+		}
+		for _, path := range paths {
+			in, err := parseInstaller(path, target)
+			if err != nil {
+				return nil, err
+			}
+			key := in.platform + "/" + in.arch
+			if other, dup := seen[key]; dup {
+				return nil, usageErrorf("%s and %s are both for %s: a release holds one installer per platform and architecture", other, in.path, key)
+			}
+			seen[key] = in.path
+			files = append(files, in)
+		}
 	}
+	return files, nil
+}
+
+// expand matches a path with * or ?, which no installer's name may hold:
+// cmd.exe and PowerShell hand them over as typed.
+func expand(path string) ([]string, error) {
+	if !strings.ContainsAny(path, "*?") {
+		return []string{path}, nil
+	}
+	found, err := filepath.Glob(path)
+	if err != nil || len(found) == 0 {
+		return nil, usageErrorf("%s matches no file", path)
+	}
+	return found, nil
+}
+
+// parseInstaller is the file at path for target, or for the platform its
+// extension names, on every architecture.
+func parseInstaller(path, target string) (installer, error) {
 	in := installer{path: path, name: filepath.Base(path), arch: "universal"}
 	if target != "" {
-		in.platform, in.arch, _ = strings.Cut(target, "/")
-		if in.arch == "" {
-			in.arch = "universal"
+		platform, arch, ok := strings.Cut(target, "/")
+		in.platform = platform
+		if ok {
+			in.arch = arch
 		}
 	} else {
 		in.platform = platformByExt[strings.ToLower(filepath.Ext(path))]
 	}
-	if in.platform != "macos" && in.platform != "windows" && in.platform != "linux" {
-		return installer{}, fmt.Errorf("%s: can't tell the platform from the extension; add @macos, @windows or @linux", path)
+	if in.platform == "" {
+		return installer{}, usageErrorf("%s: can't tell the platform from the extension; add @macos, @windows or @linux", path)
 	}
-	if in.arch != "universal" && in.arch != "x64" && in.arch != "arm64" {
-		return installer{}, fmt.Errorf("%s: the architecture must be universal, x64 or arm64", path)
+	if !fileNamePattern.MatchString(in.name) || strings.HasSuffix(in.name, ".") || strings.HasSuffix(in.name, " ") {
+		return installer{}, usageErrorf("%s: file names may contain only letters, digits, spaces and . _ - ( ), up to 200 characters, because customers download the file under this name", path)
 	}
+	info, err := os.Stat(path)
+	switch {
+	case err != nil:
+		return installer{}, usageErrorf("%w", err)
+	case !info.Mode().IsRegular():
+		return installer{}, usageErrorf("%s is not a file; package it as an installer or an archive", path)
+	case info.Size() == 0:
+		return installer{}, usageErrorf("%s is empty", path)
+	case info.Size() > maxInstaller:
+		return installer{}, usageErrorf("%s is over 50 GiB, the most an installer may be", path)
+	}
+	in.size = info.Size()
 	return in, nil
 }
 
@@ -110,7 +193,7 @@ func splitTarget(arg string) (path, target string, err error) {
 	case at >= 0 && targetPattern.MatchString(arg[at+1:]):
 		return arg[:at], arg[at+1:], nil
 	case at >= 0 && targetLike.MatchString(arg[at+1:]):
-		return "", "", fmt.Errorf("%s: @%s is not a valid target; use @macos, @windows or @linux, optionally followed by /universal, /x64 or /arm64", arg[:at], arg[at+1:])
+		return "", "", usageErrorf("%s: @%s is not a valid target; use @macos, @windows or @linux, optionally followed by /universal, /x64 or /arm64", arg[:at], arg[at+1:])
 	}
 	return arg, "", nil
 }
@@ -144,180 +227,87 @@ func (c ctxReader) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
-// publishOptions are release publish's flags.
-type publishOptions struct {
-	product, version, channel, notesFile, date, api, sparkleKey string
-	draft, public                                               bool
-	parallel                                                    int
-}
-
-func parsePublish(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) (publishOptions, []installer, error) {
-	fs := flag.NewFlagSet("release publish", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() { _, _ = fmt.Fprintln(stderr, releaseUsage); fs.PrintDefaults() }
-	var o publishOptions
-	fs.StringVar(&o.product, "product", "", "the product's ID (prd_...)")
-	fs.StringVar(&o.version, "version", "", "the release's version, such as 1.4.0 or 2.0.0-beta.1")
-	fs.StringVar(&o.channel, "channel", "", "stable or beta (default: stable, beta for a pre-release)")
-	fs.StringVar(&o.notesFile, "notes-file", "", "a plain text file of release notes")
-	fs.StringVar(&o.date, "date", "", "the date compiled into the build, YYYY-MM-DD (default: today)")
-	fs.BoolVar(&o.draft, "draft", false, "upload, but leave the release as a draft")
-	fs.BoolVar(&o.public, "public", false, "let anyone download it from the product's public links, and plugins in trial (for a trial's installers)")
-	fs.IntVar(&o.parallel, "parallel", 4, "how many parts to upload at once")
-	fs.StringVar(&o.sparkleKey, "sparkle-key", "", "a file holding the Sparkle EdDSA private key (generate_keys -x), to sign macOS installers for Sparkle")
-	o.api = getenv("AFTERGLOW_API_URL")
-	if o.api == "" {
-		o.api = "https://api.afterglow.audio"
-	}
-	if err := fs.Parse(args); err != nil {
-		return o, nil, err
-	}
-	if o.version == "" {
-		o.version = tagVersion(getenv)
-	}
-	if o.product == "" || o.version == "" || fs.NArg() == 0 {
-		fs.Usage()
-		return o, nil, errors.New("--product, --version and at least one installer are required")
-	}
-	key, err := sparkleKey(o.sparkleKey, getenv)
-	if err != nil {
-		return o, nil, err
-	}
-	files, err := readInstallers(ctx, fs.Args(), key)
-	return o, files, err
-}
-
 // readInstallers hashes each installer and, when key is set, signs the macOS
-// ones. A release holds one installer per platform and architecture.
-func readInstallers(ctx context.Context, args []string, key ed25519.PrivateKey) ([]installer, error) {
-	var files []installer
-	seen := map[string]string{}
-	for _, arg := range args {
-		in, err := parseInstaller(ctx, arg)
-		if err != nil {
-			return nil, err
+// ones.
+func (p publisher) readInstallers(ctx context.Context, files []installer, key ed25519.PrivateKey) error {
+	signed := false
+	for i := range files {
+		in := &files[i]
+		if in.size >= 1<<30 {
+			p.say("%s: reading %s...", in.name, size(in.size))
+		}
+		var err error
+		if in.size, in.sha256, err = hashFile(ctx, in.path); err != nil {
+			return err
 		}
 		if key != nil && in.platform == "macos" {
 			if in.sparkle, err = signForSparkle(ctx, key, in.path); err != nil {
-				return nil, err
+				return err
 			}
+			signed = true
 		}
-		target := in.platform + "/" + in.arch
-		if other, dup := seen[target]; dup {
-			return nil, fmt.Errorf("%s and %s are both for %s: a release holds one installer per platform and architecture", other, in.path, target)
-		}
-		seen[target] = in.path
-		files = append(files, in)
 	}
-	return files, nil
-}
-
-// tagVersion returns the pushed tag without its leading "v" when running in
-// GitHub Actions for a tag, and "" otherwise. The server checks that it is a
-// semantic version.
-func tagVersion(getenv func(string) string) string {
-	if getenv("GITHUB_ACTIONS") != "true" || getenv("GITHUB_REF_TYPE") != "tag" {
-		return ""
+	if key != nil && !signed && !p.opts.existingDraft {
+		p.say("A Sparkle key is set, but there is no macOS installer to sign.")
 	}
-	return strings.TrimPrefix(getenv("GITHUB_REF_NAME"), "v")
+	return nil
 }
 
 // runRelease is "afterglow release ...".
 func runRelease(ctx context.Context, args []string, getenv func(string) string, hc *http.Client, stdout, stderr io.Writer) int {
-	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-		_, _ = fmt.Fprintln(stdout, releaseUsage)
-		return 0
+	if len(args) > 0 && isHelp(args[0]) {
+		args = []string{"publish", "-h"}
 	}
 	if len(args) == 0 || args[0] != "publish" {
-		_, _ = fmt.Fprintln(stderr, `usage: afterglow release publish ... (run "afterglow release publish -h" for its flags)`)
-		return 2
+		printError(stderr, errors.New(`the command is "afterglow release publish" (add -h for its flags)`))
+		return exitUsage
 	}
-	o, files, err := parsePublish(ctx, args[1:], getenv, stderr)
+	o, err := parseOptions(args[1:], getenv)
 	if errors.Is(err, flag.ErrHelp) {
-		return 0
+		var unused publishOptions
+		printHelp(stdout, releaseUsage, publishFlags(&unused, new(string), new(string), new(bool)))
+		return exitOK
 	}
-	if err != nil {
-		_, _ = fmt.Fprintln(stderr, "afterglow:", err)
-		return 2
-	}
-	api, err := newAPIClient(o.api, getenv("AFTERGLOW_API_KEY"), hc)
-	if err != nil {
-		_, _ = fmt.Fprintln(stderr, "afterglow:", err)
-		return 2
-	}
-	p := publisher{api: api, hc: hc, out: stdout, opts: o}
-	if err := p.publish(ctx, files); err != nil {
-		_, _ = fmt.Fprintln(stderr, "afterglow:", err)
-		return 1
-	}
-	return 0
-}
-
-// publisher runs one release publish.
-type publisher struct {
-	api  *apiClient
-	hc   *http.Client
-	out  io.Writer
-	opts publishOptions
-}
-
-func (p publisher) say(format string, a ...any) { _, _ = fmt.Fprintf(p.out, format+"\n", a...) }
-
-// release returns the existing release for this version, or creates a
-// draft.
-func (p publisher) release(ctx context.Context) (releaseJSON, error) {
-	var list struct {
-		Data []releaseJSON `json:"data"`
-	}
-	q := url.Values{"product_id": {p.opts.product}, "version": {p.opts.version}}
-	if err := p.api.do(ctx, http.MethodGet, "/v1/releases?"+q.Encode(), nil, &list); err != nil {
-		return releaseJSON{}, err
-	}
-	if len(list.Data) > 1 || (len(list.Data) == 1 && list.Data[0].Version != p.opts.version) {
-		return releaseJSON{}, fmt.Errorf("the API answered with a release other than %s", p.opts.version)
-	}
-	body, err := p.releaseBody()
-	if err != nil {
-		return releaseJSON{}, err
-	}
+	p := publisher{hc: hc, opts: o, say: func(format string, a ...any) { _, _ = fmt.Fprintf(stderr, format+"\n", a...) }}
 	var r releaseJSON
-	if len(list.Data) == 1 {
-		r = list.Data[0]
-		switch {
-		case r.State == "draft" && len(body) > 0:
-			err = p.api.do(ctx, http.MethodPatch, "/v1/releases/"+r.ID, body, &r)
-		case r.State == "published" && p.opts.public && !r.Public: // only public changes once published
-			err = p.api.do(ctx, http.MethodPatch, "/v1/releases/"+r.ID, map[string]any{"public": true}, &r)
-		}
-		return r, err
+	said, mode := "", ""
+	if err == nil {
+		r, said, err = p.run(ctx, getenv)
 	}
-	body["product_id"], body["version"] = p.opts.product, p.opts.version
-	err = p.api.do(ctx, http.MethodPost, "/v1/releases", body, &r)
-	return r, err
+	if p.api != nil {
+		mode = p.api.mode()
+	}
+	return finish(ctx, o.json, stdout, stderr, releaseResult(&r, mode), said, err)
 }
 
-// releaseBody holds the release's channel, notes, date and public, as given.
-func (p publisher) releaseBody() (map[string]any, error) {
-	body := map[string]any{}
-	if p.opts.public {
-		body["public"] = true
+// run checks the files, the keys and the API's address before it reads or
+// sends anything, then publishes.
+func (p *publisher) run(ctx context.Context, getenv func(string) string) (releaseJSON, string, error) {
+	files, err := parseInstallers(p.opts.files)
+	if err != nil {
+		return releaseJSON{}, "", err
 	}
-	if p.opts.channel != "" {
-		body["channel"] = p.opts.channel
-	}
-	if p.opts.notesFile != "" {
-		notes, err := os.ReadFile(p.opts.notesFile)
-		if err != nil {
-			return nil, err
+	if p.opts.public != nil && *p.opts.public {
+		if err := checkPublic(files); err != nil {
+			return releaseJSON{}, "", err
 		}
-		body["notes"] = string(notes)
 	}
-	if p.opts.date != "" {
-		d, err := time.Parse(time.DateOnly, p.opts.date)
-		if err != nil {
-			return nil, fmt.Errorf("--date %q is not YYYY-MM-DD", p.opts.date)
-		}
-		body["release_date"] = d
+	base := getenv("AFTERGLOW_API_URL")
+	if base == "" {
+		base = defaultAPI
 	}
-	return body, nil
+	if p.api, err = newAPIClient(base, getenv("AFTERGLOW_API_KEY"), p.hc); err != nil {
+		return releaseJSON{}, "", err
+	}
+	p.api.retrying = func(err error, wait time.Duration) {
+		p.say("%s; trying again in %s.", oneLine(err.Error()), wait)
+	}
+	key, err := sparkleKey(p.opts.sparkleKey, getenv)
+	if err != nil {
+		return releaseJSON{}, "", err
+	}
+	if err := p.readInstallers(ctx, files, key); err != nil {
+		return releaseJSON{}, "", err
+	}
+	return p.publish(ctx, files)
 }

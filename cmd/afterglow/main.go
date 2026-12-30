@@ -70,8 +70,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stdout, "afterglow", cliVersion())
 		return 0
 	default:
-		_, _ = fmt.Fprintf(stderr, "afterglow: unknown command %q\n", args[0])
-		return 2
+		printError(stderr, fmt.Errorf("unknown command %q; run \"afterglow help\" for the commands", args[0]))
+		return exitUsage
 	}
 }
 

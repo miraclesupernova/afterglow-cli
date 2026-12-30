@@ -7,13 +7,15 @@
 # Archives are named afterglow_<version>_<os>_<arch>.tar.gz (.zip on
 # Windows), each holding the one binary. The build uses no cgo, so each
 # binary runs without any system libraries. Builds are reproducible: the
-# binary is built with -trimpath, and the archives carry a fixed timestamp
-# and no owner, so the same commit gives the same checksums.
+# same commit and Go version give the same programs on any machine. The
+# archives carry the commit's time and no owner, but macOS and Linux write tar
+# headers differently, so compare the programs, not a .tar.gz's checksum.
 #
 # The Windows programs get their signatures from signatures/VERSION, when the
 # checkout has them (winsig.py attaches them). With REQUIRE_SIGNATURES=1 a
 # release version without them stops the build; a pre-release may go unsigned.
 set -euo pipefail
+export TZ=UTC # touch and zip write local times
 
 name=$(basename "$0")
 version=${1:?usage: $name VERSION OUTDIR [GOOS/GOARCH ...]}

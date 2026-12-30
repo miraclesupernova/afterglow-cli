@@ -17,30 +17,22 @@ var (
 	checkWait = time.Hour
 )
 
-// pollFailures is how many reads of the release in a row may fail with a
-// network error or a 5xx before the wait gives up: a blip during an hour's
-// wait shouldn't throw away uploads that are being checked. Each retry
-// waits twice as long as the last (3s, 6s, ... 48s: about a minute and a
-// half in all).
-const pollFailures = 5
-
 // waitChecked waits until every installer of the release has passed its
-// check. One that failed ends the wait with Afterglow's reason; running
-// publish again uploads it anew.
-func (p publisher) waitChecked(ctx context.Context, releaseID string) error {
+// check, and leaves the release as it then is in r. One that failed ends the
+// wait with Afterglow's reason; running publish again uploads it anew.
+func (p publisher) waitChecked(ctx context.Context, r *releaseJSON) error {
 	deadline := time.Now().Add(checkWait)
 	said := false
 	for {
-		r, err := p.pollRelease(ctx, releaseID)
-		if err != nil {
+		if err := p.call(ctx, r, http.MethodGet, nil); err != nil {
 			return err
 		}
-		left, err := checking(r)
+		left, err := p.checking(*r)
 		if err != nil || left == 0 {
 			return err
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%d installer(s) are still being checked after %s; run publish again later to publish %s", left, checkWait, r.Version)
+			return temporaryErrorf("%d installer(s) are still being checked after %s; run publish again later to publish %s", left, checkWait, r.Version)
 		}
 		if !said {
 			p.say("Waiting for Afterglow to check %d installer(s)...", left)
@@ -52,40 +44,18 @@ func (p publisher) waitChecked(ctx context.Context, releaseID string) error {
 	}
 }
 
-// pollRelease reads the release, trying again after a network error or a
-// 5xx, up to pollFailures times in a row, each wait twice the last.
-func (p publisher) pollRelease(ctx context.Context, releaseID string) (releaseJSON, error) {
-	for failures := 0; ; failures++ {
-		var r releaseJSON
-		err := p.api.do(ctx, http.MethodGet, "/v1/releases/"+releaseID, nil, &r)
-		if err == nil || !retryable(err) || failures >= pollFailures {
-			return r, err
-		}
-		if err := pause(ctx, checkPoll<<failures); err != nil {
-			return r, err
-		}
-	}
-}
-
-// pause waits d, or until ctx ends.
-func pause(ctx context.Context, d time.Duration) error {
-	select {
-	case <-time.After(d):
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 // checking is how many of r's installers are still being checked, or the
 // reason one failed its check.
-func checking(r releaseJSON) (int, error) {
-	n := 0
+func (p publisher) checking(r releaseJSON) (int, error) {
+	n, next := 0, "run publish again to upload it anew"
+	if p.opts.existingDraft {
+		next = "run the command that uploaded it again, then this one"
+	}
 	for i := range r.Artifacts {
 		a := &r.Artifacts[i]
 		switch a.State {
 		case "failed":
-			return 0, fmt.Errorf("%s: Afterglow's check of the upload failed: %s; run publish again to upload it anew", a.FileName, a.Failure)
+			return 0, &exitError{exitFailed, "CHECK_FAILED", fmt.Errorf("%s: Afterglow's check of the upload failed: %s; %s", a.FileName, a.Failure, next)}
 		case "verifying":
 			n++
 		}

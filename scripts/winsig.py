@@ -6,9 +6,9 @@
 
 The CLI's builds are reproducible, so a program built and signed on one machine
 and the one the release workflow builds are the same file. Only the signature
-travels, and attach refuses one made for a different program. It compares the
-program's hash with the one in the signature; it doesn't check the certificate,
-which is Windows' job (signtool verify /pa).
+travels, and attach refuses one made for a different program: it must be a
+certificate table of its own length whose signed SHA-256 is the program's. Who
+signed it is Windows' to check (signtool verify /pa, which sign-cli runs).
 
 Standard library only.
 """
@@ -46,6 +46,24 @@ def checksum(data, at):
     return total + len(data)
 
 
+# A SHA-256 DigestInfo without its 32 bytes, as Authenticode's signed content
+# holds the program's hash.
+DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+
+
+def signs(signature, digest):
+    """Whether signature is one PKCS #7 entry that names digest."""
+    if len(signature) < 16 or len(signature) % 8:
+        return False
+    length, revision, kind = struct.unpack_from("<IHH", signature)
+    padded = length + -length % 8
+    return (
+        (padded, revision, kind) == (len(signature), 0x200, 2)
+        and signature[8] == 0x30
+        and DIGEST_INFO + digest in signature[8:length]
+    )
+
+
 def extract(signed_path, signature_path):
     with open(signed_path, "rb") as f:
         data = f.read()
@@ -70,8 +88,8 @@ def attach(program_path, signature_path):
     data += bytes(-len(data) % 8)
     # What Authenticode signs: the file without its checksum and this entry.
     digest = hashlib.sha256(data[:check] + data[check + 4 : entry] + data[entry + 8 :]).digest()
-    if digest not in signature:
-        fail(f"{signature_path} was made for another build of {program_path}")
+    if not signs(signature, digest):
+        fail(f"{signature_path} isn't a signature of this build of {program_path}")
     struct.pack_into("<II", data, entry, len(data), len(signature))
     data += signature
     struct.pack_into("<I", data, check, checksum(data, check))

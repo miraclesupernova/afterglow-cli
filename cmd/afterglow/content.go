@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
@@ -12,7 +13,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -49,7 +49,7 @@ type contentKey struct {
 // name is the key's ID as the console shows it.
 func (k contentKey) name() string { return "cnk_" + hex.EncodeToString(k.id[:]) }
 
-var errContentKey = errors.New("the content key must be the whole text the console shows, starting with agck_; copy it again")
+var errContentKey = usageErrorf("the content key must be the whole text the console shows, starting with agck_; copy it again")
 
 // parseContentKey reads the key as the console shows it. Its last four
 // bytes check the rest: a mistyped key would seal content nobody can open.
@@ -78,13 +78,13 @@ func readContentKey(path string, getenv func(string) string) (contentKey, error)
 		if err != nil {
 			// Not the path itself: a key pasted here by mistake would be
 			// printed, and CI logs keep it.
-			return contentKey{}, errors.New("--key-file: can't read the key file; the flag takes a file path, " +
+			return contentKey{}, usageErrorf("--key-file: can't read the key file; the flag takes a file path, " +
 				"and AFTERGLOW_CONTENT_KEY takes the key itself")
 		}
 		text = string(b)
 	}
 	if strings.TrimSpace(text) == "" {
-		return contentKey{}, errors.New("set AFTERGLOW_CONTENT_KEY to your product's content key, or pass --key-file")
+		return contentKey{}, usageErrorf("set AFTERGLOW_CONTENT_KEY to your product's content key, or pass --key-file")
 	}
 	return parseContentKey(text)
 }
@@ -107,39 +107,53 @@ func sealContent(k contentKey, plain []byte, random io.Reader) ([]byte, error) {
 
 func runContent(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("content seal", flag.ContinueOnError)
-	out := fs.String("out", "", "the sealed file to write")
-	keyFile := fs.String("key-file", "", "a file holding the content key, instead of AFTERGLOW_CONTENT_KEY")
-	usage := func(w io.Writer) {
-		_, _ = fmt.Fprintln(w, contentUsage)
-		fs.SetOutput(w)
-		fs.PrintDefaults()
+	fs.SetOutput(io.Discard) // errors are printed once, by finish
+	out := fs.String("out", "", "the sealed `file` to write")
+	keyFile := fs.String("key-file", "", "a `file` holding the content key, instead of AFTERGLOW_CONTENT_KEY")
+	asJSON := fs.Bool("json", false, "print the result as one line of JSON on stdout")
+	if len(args) > 0 && isHelp(args[0]) {
+		args = []string{"seal", "-h"}
 	}
-	fs.SetOutput(io.Discard) // the errors are printed below, once
-	if len(args) > 0 && args[0] == "seal" {
-		args = args[1:]
-	} else if !slices.ContainsFunc(args, isHelp) {
-		usage(stderr)
-		return 2
+	if len(args) == 0 || args[0] != "seal" {
+		printError(stderr, errors.New(`the command is "afterglow content seal" (add -h for its flags)`))
+		return exitUsage
 	}
-	err := fs.Parse(args)
-	if errors.Is(err, flag.ErrHelp) || slices.ContainsFunc(args, isHelp) {
-		usage(stdout)
-		return 0
+	err := fs.Parse(args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		printHelp(stdout, contentUsage, fs)
+		return exitOK
 	}
-	if err != nil || *out == "" || fs.NArg() != 1 {
-		usage(stderr)
-		return 2
+	if err != nil {
+		*asJSON = wantsJSON(args)
+		err = flagError("content seal", err)
+	} else {
+		err = checkSeal(*out, fs.Args())
 	}
-	k, err := readContentKey(*keyFile, getenv)
+	var k contentKey
+	if err == nil {
+		k, err = readContentKey(*keyFile, getenv)
+	}
 	if err == nil {
 		err = sealFile(k, fs.Arg(0), *out)
 	}
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "afterglow: %v\n", err)
-		return 1
+	var res result
+	if err == nil {
+		res = result{File: *out, ContentKeyID: k.name()}
 	}
-	_, _ = fmt.Fprintf(stdout, "sealed %s with %s\n", *out, k.name())
-	return 0
+	return finish(context.Background(), *asJSON, stdout, stderr, res, fmt.Sprintf("sealed %s with %s", *out, k.name()), err)
+}
+
+// checkSeal checks that one file and --out are named.
+func checkSeal(out string, files []string) error {
+	switch {
+	case len(files) > 1 && strings.HasPrefix(files[1], "-"):
+		return usageErrorf("put the flags before the file")
+	case len(files) != 1:
+		return usageErrorf("name one file to seal")
+	case out == "":
+		return usageErrorf("--out is required: the sealed file to write")
+	}
+	return nil
 }
 
 func isHelp(arg string) bool {
@@ -150,14 +164,21 @@ func isHelp(arg string) bool {
 // stops halfway never packages a cut-off file.
 func sealFile(k contentKey, in, out string) error {
 	info, err := os.Stat(in)
+	if errors.Is(err, os.ErrNotExist) {
+		// Not the name itself: it may be a key pasted here by mistake.
+		return usageErrorf("the file to seal doesn't exist")
+	}
 	if err != nil {
 		return err
 	}
+	if !info.Mode().IsRegular() {
+		return usageErrorf("%s is not a file", in)
+	}
 	if info.Size() > maxContentFile {
-		return fmt.Errorf("%s: over 256 MiB; the plugin opens a sealed file in memory, so seal it as several smaller ones", in)
+		return usageErrorf("%s: over 256 MiB; the plugin opens a sealed file in memory, so seal it as several smaller ones", in)
 	}
 	if to, err := os.Stat(out); err == nil && os.SameFile(info, to) {
-		return errors.New("--out is the file to seal: name another, so the original stays")
+		return usageErrorf("--out is the file to seal: name another, so the original stays")
 	}
 	plain, err := os.ReadFile(in) // G304: the file the user asked to seal
 	if err != nil {
