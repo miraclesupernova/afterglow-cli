@@ -30,7 +30,10 @@ jobs:
           go-version-file: go.mod
           cache: false
       - run: go test ./...
+      # The Windows programs must have their signatures (signatures/<version>), made for this very build.
       - name: Build
+        env:
+          REQUIRE_SIGNATURES: "1"
         run: scripts/dist.sh "${GITHUB_REF_NAME#v}" dist
       - name: Publish
         env:

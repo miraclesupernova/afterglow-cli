@@ -30,7 +30,13 @@ the plugin opens it. This command uses no network.
 
 ## Install
 
-Download the archive for your platform from
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```sh
+brew install miraclesupernova/tap/afterglow
+```
+
+Or download the archive for your platform from
 [Releases](https://github.com/miraclesupernova/afterglow-cli/releases), check it against
 `SHA256SUMS`, and put `afterglow` on your PATH:
 
@@ -40,7 +46,8 @@ tar -xzf afterglow_<version>_darwin_arm64.tar.gz
 ```
 
 On Linux, check with `sha256sum -c SHA256SUMS --ignore-missing`. On Windows, unzip
-`afterglow_<version>_windows_amd64.zip` (or `_arm64`). On macOS, if you downloaded the archive in a
+`afterglow_<version>_windows_amd64.zip` (or `_arm64`). From 0.3.1, the Windows programs are signed by
+Miracle Supernova OÜ: see **Properties > Digital Signatures** in Explorer. On macOS, if you downloaded the archive in a
 browser, run `xattr -d com.apple.quarantine afterglow` once so Gatekeeper lets it run.
 
 With Go 1.26 or later, you can also build it yourself:

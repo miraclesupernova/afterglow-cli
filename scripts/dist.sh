@@ -9,6 +9,10 @@
 # binary runs without any system libraries. Builds are reproducible: the
 # binary is built with -trimpath, and the archives carry a fixed timestamp
 # and no owner, so the same commit gives the same checksums.
+#
+# The Windows programs get their signatures from signatures/VERSION, when the
+# checkout has them (winsig.py attaches them). With REQUIRE_SIGNATURES=1 a
+# release version without them stops the build; a pre-release may go unsigned.
 set -euo pipefail
 
 name=$(basename "$0")
@@ -57,6 +61,15 @@ for target in "${targets[@]}"; do
 	mkdir -p "$dir"
 	(cd "$root" && CGO_ENABLED=0 GOOS=$goos GOARCH=$goarch go build -trimpath -buildvcs=false \
 		-ldflags "-s -w -X main.version=$version" -o "$dir/$exe" ./cmd/afterglow)
+	if [ "$goos" = windows ]; then
+		signature="$root/signatures/$version/windows_$goarch.sig"
+		if [ -f "$signature" ]; then
+			"$root/scripts/winsig.py" attach "$dir/$exe" "$signature"
+		elif [ -n "${REQUIRE_SIGNATURES:-}" ] && [[ $version != *-* ]]; then
+			echo "$name: no signature for windows/$goarch $version" >&2
+			exit 1
+		fi
+	fi
 	touch -t "$touch_stamp" "$dir/$exe"
 	archive="afterglow_${version}_${goos}_${goarch}"
 	if [ "$goos" = windows ]; then
